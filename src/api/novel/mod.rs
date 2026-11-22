@@ -208,17 +208,19 @@ pub struct BrowserSession {
 
 /// Hosts whose pages must be fetched through the embedded browser window,
 /// not plain HTTP — either Cloudflare binds clearance to the browser's TLS
-/// fingerprint (novelupdates, freewebnovel, lightnovelpub, novelfire) or the
-/// content is rendered client-side by JavaScript (novellunar, novelarrow).
+/// fingerprint (novelupdates, freewebnovel, lightnovelpub, novelfire,
+/// novelphoenix) or the content is rendered client-side by JavaScript
+/// (novellunar, novelarrow).
 /// These are only ever routed on an explicit, manual user action (never in
 /// background checks).
-pub const WEBVIEW_ROUTED_HOSTS: [&str; 6] = [
+pub const WEBVIEW_ROUTED_HOSTS: [&str; 7] = [
     "novelupdates.com",
     "novellunar.com",
     "novelarrow.com",
     "freewebnovel.com",
     "lightnovelpub.me",
     "novelfire.net",
+    "novelphoenix.com",
 ];
 
 /// Returns true when a URL's host must go through the browser window.
@@ -1137,6 +1139,7 @@ mod tests {
             "freewebnovel.com",
             "lightnovelpub.me",
             "novelfire.net",
+            "novelphoenix.com",
         ] {
             assert!(is_webview_routed(&format!("https://www.{host}/book/x")));
             assert!(!is_webview_routed(&format!("https://not{host}/book/x")));

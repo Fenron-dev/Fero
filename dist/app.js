@@ -1599,7 +1599,10 @@ $("detail-logout").addEventListener("click", async () => {
 $("detail-check").addEventListener("click", async () => {
   const item = currentItem();
   if (!item) return;
-  await startCheck(item.kind, item.id);
+  // A clicked check is explicitly user initiated. This is required for
+  // Cloudflare/JavaScript sources such as NovelPhoenix, which are fetched
+  // through the visible embedded browser instead of plain HTTP.
+  await startCheck(item.kind, item.id, { manual: true });
 });
 
 /* Quelle und Plattformen im Systembrowser. Die Knoepfe stehen nur da, wenn es
