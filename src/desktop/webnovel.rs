@@ -56,6 +56,11 @@ static WEBNOVEL_CHECK_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Monotonic part of generated job ids.
 static WEBNOVEL_JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the webnovel worker currently owns its engine slot.
+pub(super) fn is_check_active() -> bool {
+    WEBNOVEL_CHECK_ACTIVE.load(Ordering::SeqCst)
+}
+
 /// Progress snapshot of one check job, polled by the frontend.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -981,6 +986,19 @@ pub(super) fn build_webnovel_check_response(body: &[u8]) -> WebnovelCheckRespons
         }
     };
 
+    if super::tray::scheduled_chain_active() {
+        return WebnovelCheckResponse {
+            job_id: None,
+            error: Some("Eine Prüfung läuft bereits.".to_string()),
+        };
+    }
+    if super::manga::is_check_active() {
+        return WebnovelCheckResponse {
+            job_id: None,
+            error: Some("Eine Manga-Prüfung läuft bereits.".to_string()),
+        };
+    }
+
     // Reject overlapping runs; the flag is released by the worker's guard.
     if WEBNOVEL_CHECK_ACTIVE
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1087,6 +1105,7 @@ pub(super) fn start_scheduled_check() -> bool {
 /// cached chapters stay cached and the next run continues where this one
 /// stopped — "genug für jetzt", nicht "mach es rückgängig".
 pub(super) fn build_webnovel_stop_response(body: &[u8]) -> SimpleResponse {
+    super::tray::request_scheduled_stop();
     let job_id = serde_json::from_slice::<WebnovelStopRequest>(body)
         .ok()
         .and_then(|req| req.job_id);

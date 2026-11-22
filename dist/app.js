@@ -1727,7 +1727,7 @@ $("detail-delete").addEventListener("click", async () => {
 
 // ── Prüflauf ─────────────────────────────────────────────────────────────
 
-$("check-all").addEventListener("click", () => startCheck(null, null));
+$("check-all").addEventListener("click", () => startCheck(null, null, { manual: true }));
 
 /* Der gerade laufende Job, damit der Stopp-Knopf weiss, wen er meint. */
 let activeJob = null;

@@ -81,6 +81,11 @@ static MANGA_JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// How long a finished job stays pollable before it is dropped.
 const MANGA_JOB_RETENTION_SECS: u64 = 10 * 60;
 
+/// Whether the manga worker currently owns its engine slot.
+pub(crate) fn is_check_active() -> bool {
+    MANGA_CHECK_ACTIVE.load(Ordering::SeqCst)
+}
+
 /// How many chapters may fail back to back before the run aborts.
 const MAX_CONSECUTIVE_CHAPTER_FAILURES: usize = 5;
 /// Largest accepted page image; guards against a mislabelled huge download.
@@ -1028,6 +1033,19 @@ pub(crate) fn build_check_response(body: &[u8]) -> MangaCheckResponse {
         }
     };
 
+    if super::tray::scheduled_chain_active() {
+        return MangaCheckResponse {
+            job_id: None,
+            error: Some("Eine Prüfung läuft bereits.".to_string()),
+        };
+    }
+    if super::webnovel::is_check_active() {
+        return MangaCheckResponse {
+            job_id: None,
+            error: Some("Eine Webnovel-Prüfung läuft bereits.".to_string()),
+        };
+    }
+
     if MANGA_CHECK_ACTIVE
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -1134,6 +1152,7 @@ pub(super) fn start_scheduled_check() -> bool {
 /// chapters already written stay written, and the next run picks up where this
 /// one left off — stopping is "genug für jetzt", not "mach es rückgängig".
 pub(crate) fn build_stop_response(body: &[u8]) -> MangaSimpleResponse {
+    super::tray::request_scheduled_stop();
     let job_id = serde_json::from_slice::<StopRequest>(body)
         .ok()
         .and_then(|req| req.job_id);

@@ -29,6 +29,15 @@ static SCHEDULE_PAUSED: AtomicBool = AtomicBool::new(false);
 /// UNIX timestamp of the last scheduled run.
 static LAST_SCHEDULED_RUN: AtomicU64 = AtomicU64::new(0);
 
+/// Ensures that the automatic run is one shared queue across media engines.
+///
+/// Webnovels and manga used to start their own worker at the same time. That
+/// made a slow browser-backed source such as NovelPhoenix compete with a
+/// second burst of source requests during app startup.
+static SCHEDULED_CHAIN_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Set by the stop endpoint so a queued second engine is not started later.
+static SCHEDULED_CHAIN_STOP: AtomicBool = AtomicBool::new(false);
+
 /// Label of the main window.
 ///
 /// Lives here rather than in `tauri.conf.json`: the window is built in code
@@ -138,21 +147,63 @@ fn start_timer() {
     });
 }
 
-/// Starts the scheduled run of both engines; returns how many actually began.
+/// Starts one scheduled queue across both engines; returns whether it began.
 ///
-/// Both, not one. Until 2026-09-02 only the novel engine was started here, so a
-/// manga subscription was never fetched unless someone opened the window and
-/// clicked — in the one part of the program whose entire purpose is running
-/// when nobody is looking.
-///
-/// The two run side by side rather than one after the other: they touch
-/// different hosts and different folders, and their "already running" flags are
-/// separate for exactly that reason. A slow novel run must not mean manga are
-/// skipped for the rest of the day.
+/// The queue deliberately does not run the engines side by side. A slow
+/// browser-backed source such as NovelPhoenix must not compete with a second
+/// burst of source requests during app startup.
 fn start_scheduled_checks() -> usize {
-    let novels = webnovel::start_scheduled_check();
-    let comics = manga::start_scheduled_check();
-    usize::from(novels) + usize::from(comics)
+    if SCHEDULED_CHAIN_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return 0;
+    }
+
+    SCHEDULED_CHAIN_STOP.store(false, Ordering::SeqCst);
+    if webnovel::is_check_active() || manga::is_check_active() {
+        SCHEDULED_CHAIN_ACTIVE.store(false, Ordering::SeqCst);
+        return 0;
+    }
+    std::thread::spawn(|| {
+        run_scheduled_engine(webnovel::start_scheduled_check, webnovel::is_check_active);
+
+        if !SCHEDULED_CHAIN_STOP.load(Ordering::SeqCst) {
+            run_scheduled_engine(manga::start_scheduled_check, manga::is_check_active);
+        }
+
+        SCHEDULED_CHAIN_ACTIVE.store(false, Ordering::SeqCst);
+    });
+    1
+}
+
+/// Starts one engine and waits until its complete worker has stopped.
+///
+/// If a manually started run already owns the engine, the scheduler waits for
+/// that run instead of starting a second one beside it.
+fn run_scheduled_engine(start: fn() -> bool, is_active: fn() -> bool) {
+    if SCHEDULED_CHAIN_STOP.load(Ordering::SeqCst) {
+        return;
+    }
+    let _started = start();
+    while is_active() && !SCHEDULED_CHAIN_STOP.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A cancellation request still needs the worker to release its active
+    // flag before the chain is considered finished.
+    while is_active() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Stops the automatic queue as well as the currently active engine job.
+pub(super) fn request_scheduled_stop() {
+    SCHEDULED_CHAIN_STOP.store(true, Ordering::SeqCst);
+}
+
+/// Whether the shared automatic queue currently owns the check slot.
+pub(super) fn scheduled_chain_active() -> bool {
+    SCHEDULED_CHAIN_ACTIVE.load(Ordering::SeqCst)
 }
 
 /// Whether the configured interval has elapsed.
