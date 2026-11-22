@@ -13,7 +13,7 @@ env:
 jobs:
   check:
     name: Format, Lint, Tests
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -68,7 +68,7 @@ jobs:
   build:
     name: DMG bauen
     needs: check
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       # Nur als Schalter fuer `if:`. Die echten APPLE_*-Namen duerfen hier
       # NICHT stehen: fehlt ein Secret, definiert GitHub die Variable
