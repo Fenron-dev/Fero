@@ -100,7 +100,9 @@ impl NovelSource for NovelPhoenixSource {
                 info.completed_hint = fallback.as_deref().and_then(completed_from_status);
                 info.source_status_text = info.source_status_text.take().or(fallback);
             }
-            last = last.max(last_pagination_page(&page_html)).min(MAX_TOC_PAGES);
+            last = last
+                .max(last_pagination_page(&page_html))
+                .min(MAX_TOC_PAGES);
             if page >= last {
                 break;
             }
