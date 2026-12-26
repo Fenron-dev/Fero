@@ -384,7 +384,11 @@ impl PoliteClient {
             match self.try_get(url, headers) {
                 Ok(result) => return Ok(result),
                 Err(RequestFailure::Challenge(error)) => {
-                    if let Some(renderer) = self.renderer.as_ref().filter(|_| allows_browser_fallback(url)) {
+                    if let Some(renderer) = self
+                        .renderer
+                        .as_ref()
+                        .filter(|_| allows_browser_fallback(url))
+                    {
                         self.respect_delay(url);
                         return Ok((url.to_string(), renderer(url)?));
                     }
@@ -442,7 +446,9 @@ impl PoliteClient {
             self.respect_delay_with(url, delay);
             match self.try_get_bytes(url, referer) {
                 Ok(bytes) => return Ok(bytes),
-                Err(RequestFailure::Fatal(error) | RequestFailure::Challenge(error)) => return Err(error),
+                Err(RequestFailure::Fatal(error) | RequestFailure::Challenge(error)) => {
+                    return Err(error)
+                }
                 Err(RequestFailure::Transient(error)) => {
                     if attempt as usize >= RETRY_BACKOFF_SECS.len() || attempt >= MAX_RETRIES {
                         return Err(error);
@@ -543,7 +549,9 @@ impl PoliteClient {
             }
             match Self::send_for_text(request, url) {
                 Ok((_, text)) => return Ok(text),
-                Err(RequestFailure::Fatal(error) | RequestFailure::Challenge(error)) => return Err(error),
+                Err(RequestFailure::Fatal(error) | RequestFailure::Challenge(error)) => {
+                    return Err(error)
+                }
                 Err(RequestFailure::Transient(error)) => {
                     if attempt as usize >= RETRY_BACKOFF_SECS.len() || attempt >= MAX_RETRIES {
                         return Err(error);
@@ -917,6 +925,24 @@ pub fn extract_content(html: &Html, selectors: &[&str]) -> Option<String> {
     None
 }
 
+/// A reader shell without visible text must never count as a downloaded chapter.
+fn sanitized_chapter(html: &Html, selectors: &[&str]) -> Option<String> {
+    for selector in selectors {
+        let Some(raw) = extract_content(html, &[selector]) else {
+            continue;
+        };
+        let xhtml = sanitize_to_xhtml(&raw);
+        if Html::parse_fragment(&xhtml)
+            .root_element()
+            .text()
+            .any(|text| !text.trim().is_empty())
+        {
+            return Some(xhtml);
+        }
+    }
+    None
+}
+
 /// Heuristic: does a link's text look like a chapter entry?
 ///
 /// Implemented by hand because the project intentionally avoids a regex
@@ -1118,7 +1144,7 @@ mod tests {
             "novelphoenix"
         );
         assert_eq!(
-            detect_source("https://freewebnovel.com/book/x").id(),
+            detect_source("https://freewebnovel.com/novel/x").id(),
             "freewebnovel"
         );
         assert_eq!(
@@ -1141,14 +1167,20 @@ mod tests {
             detect_source("https://novelping.com/book/x").id(),
             "novelarrow"
         );
-        assert_eq!(detect_source("https://novelight.net/book/x").id(), "novelight");
+        assert_eq!(
+            detect_source("https://novelight.net/book/x").id(),
+            "novelight"
+        );
         for host in [
             "novelfull.com",
             "novelfull.net",
             "novgo.net",
             "readnovelfull.com",
         ] {
-            assert_eq!(detect_source(&format!("https://{host}/x")).id(), "novelfull");
+            assert_eq!(
+                detect_source(&format!("https://{host}/x")).id(),
+                "novelfull"
+            );
         }
         assert_eq!(detect_source("https://random-site.org/n/1").id(), "generic");
     }

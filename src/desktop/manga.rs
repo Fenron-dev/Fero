@@ -1424,7 +1424,9 @@ fn check_one(
         .known_chapters
         .iter()
         .enumerate()
-        .filter(|(_, chapter)| chapter.needs_fetch() && !manga::madara::is_plugin_entry(&chapter.url))
+        .filter(|(_, chapter)| {
+            chapter.needs_fetch() && !manga::madara::is_plugin_entry(&chapter.url)
+        })
         .map(|(position, _)| position)
         .collect();
     // Gesamtbestand deckeln (zum Reinschnuppern), zusaetzlich zum Lauf-Limit.

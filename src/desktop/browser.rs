@@ -951,7 +951,10 @@ pub(crate) fn render_page_via_window(url: &str) -> Result<String> {
             }
             continue;
         }
-        if let Some(code @ 500..=599) = meta.strip_prefix("HTTP:").and_then(|s| s.parse::<u16>().ok()) {
+        if let Some(code @ 500..=599) = meta
+            .strip_prefix("HTTP:")
+            .and_then(|s| s.parse::<u16>().ok())
+        {
             return Err(FeroError::ExternalApi(format!(
                 "Quelle derzeit nicht erreichbar (HTTP {code}): {url}"
             )));
@@ -1058,6 +1061,5 @@ pub(crate) fn render_page_via_window(url: &str) -> Result<String> {
             debug_log(&format!("render: OK html.len={}", html.len()));
             return Ok(html);
         }
-
     }
 }

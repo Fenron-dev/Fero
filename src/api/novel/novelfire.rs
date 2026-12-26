@@ -9,19 +9,18 @@
 use scraper::{Html, Selector};
 
 use super::{
-    absolutize, extract_content, og_image, sanitize_to_xhtml, ChapterContent, ChapterRef,
-    NovelInfo, NovelSource, PoliteClient,
+    absolutize, og_image, sanitized_chapter, ChapterContent, ChapterRef, NovelInfo, NovelSource,
+    PoliteClient,
 };
 use crate::error::{FeroError, Result};
 
 const MAX_TOC_PAGES: u32 = 1_000;
-const CHAPTER_CONTENT_SELECTORS: [&str; 6] = [
+const CHAPTER_CONTENT_SELECTORS: [&str; 5] = [
     "article#chapter-article #content",
     "#chapter-article #content",
     "#content",
     ".chapter-content",
     ".chapter-container",
-    "main",
 ];
 
 pub struct NovelFireSource;
@@ -43,16 +42,21 @@ impl NovelSource for NovelFireSource {
         let (_final_url, body) = client.get_text(&chapters_base)?;
         let html = Html::parse_document(&body);
         info.chapters = parse_chapter_links(&base, &html);
-        let last_page = last_page(&html).min(MAX_TOC_PAGES);
-        for page in 2..=last_page {
+        let mut last = last_page(&html).min(MAX_TOC_PAGES);
+        let mut page = 2;
+        while page <= last {
             let page_url = format!("{chapters_base}?page={page}");
             let (_final_url, body) = client.get_text(&page_url)?;
             let html = Html::parse_document(&body);
             let mut page_chapters = parse_chapter_links(&base, &html);
             if page_chapters.is_empty() {
-                break;
+                return Err(FeroError::ExternalApi(format!(
+                    "NovelFire: Kapitelliste auf Seite {page} fehlt: {base}"
+                )));
             }
+            last = last.max(last_page(&html)).min(MAX_TOC_PAGES);
             info.chapters.append(&mut page_chapters);
+            page += 1;
         }
 
         let mut seen = std::collections::HashSet::new();
@@ -87,23 +91,7 @@ impl NovelSource for NovelFireSource {
 /// the broader selectors keep older and mirror layouts working. Empty shells
 /// are ignored so a successful HTTP response cannot become an empty chapter.
 fn extract_chapter_content(html: &Html) -> Option<String> {
-    for raw_selector in CHAPTER_CONTENT_SELECTORS {
-        let Some(raw) = extract_content(html, &[raw_selector]) else {
-            continue;
-        };
-        let sanitized = sanitize_to_xhtml(&raw);
-        if has_visible_text(&sanitized) {
-            return Some(sanitized);
-        }
-    }
-    None
-}
-
-fn has_visible_text(xhtml: &str) -> bool {
-    Html::parse_fragment(xhtml)
-        .root_element()
-        .text()
-        .any(|text| !text.trim().is_empty())
+    sanitized_chapter(html, &CHAPTER_CONTENT_SELECTORS)
 }
 
 fn parse_novel_page(page_url: &str, html: &Html) -> Result<NovelInfo> {
@@ -293,7 +281,8 @@ mod tests {
     #[test]
     fn ignores_empty_reader_shells() {
         let html = Html::parse_document(
-            r#"<article id="chapter-article"><div id="content"><div></div></div></article>"#,
+            r#"<main><nav>Next Chapter</nav><article id="chapter-article">
+              <div id="content"><div></div></div></article></main>"#,
         );
         assert!(extract_chapter_content(&html).is_none());
     }

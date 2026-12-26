@@ -35,8 +35,8 @@
 use scraper::{Html, Selector};
 
 use super::{
-    absolutize, extract_content, og_image, sanitize_to_xhtml, ChapterContent, ChapterRef,
-    NovelInfo, NovelSource, PoliteClient,
+    absolutize, og_image, sanitized_chapter, ChapterContent, ChapterRef, NovelInfo, NovelSource,
+    PoliteClient,
 };
 use crate::api::release_date;
 use crate::core::subscription::unix_now;
@@ -76,13 +76,16 @@ impl NovelSource for NovelPhoenixSource {
         // Walk the paginated chapter list.
         let base = chapters_base_url(&final_url);
         let mut page = 1u32;
+        let mut last = 1;
         loop {
             let page_url = format!("{base}?page={page}");
             let (_page_final, page_body) = client.get_text(&page_url)?;
             let page_html = Html::parse_document(&page_body);
             let mut chapters = parse_chapter_links(&final_url, &page_html);
             if chapters.is_empty() {
-                break;
+                return Err(FeroError::ExternalApi(format!(
+                    "Novel Phoenix: Kapitelliste auf Seite {page} fehlt: {final_url}"
+                )));
             }
             info.chapters.append(&mut chapters);
             // Rows carry their own dates, so the newest one may be on any page
@@ -97,7 +100,8 @@ impl NovelSource for NovelPhoenixSource {
                 info.completed_hint = fallback.as_deref().and_then(completed_from_status);
                 info.source_status_text = info.source_status_text.take().or(fallback);
             }
-            if page >= last_pagination_page(&page_html).min(MAX_TOC_PAGES) {
+            last = last.max(last_pagination_page(&page_html)).min(MAX_TOC_PAGES);
+            if page >= last {
                 break;
             }
             page += 1;
@@ -107,23 +111,18 @@ impl NovelSource for NovelPhoenixSource {
         info.chapters
             .retain(|chapter| seen.insert(chapter.url.clone()));
 
-        if info.chapters.is_empty() {
-            return Err(FeroError::ExternalApi(format!(
-                "Keine Kapitel auf der Seite gefunden: {final_url}"
-            )));
-        }
         Ok(info)
     }
 
     fn fetch_chapter(&self, client: &PoliteClient, chapter: &ChapterRef) -> Result<ChapterContent> {
         let (_final_url, body) = client.get_text(&chapter.url)?;
         let html = Html::parse_document(&body);
-        let content = extract_content(&html, &CHAPTER_CONTENT_SELECTORS).ok_or_else(|| {
+        let xhtml = sanitized_chapter(&html, &CHAPTER_CONTENT_SELECTORS).ok_or_else(|| {
             FeroError::ExternalApi(format!("Kapitelinhalt nicht gefunden: {}", chapter.url))
         })?;
         Ok(ChapterContent {
             title: chapter.title.clone(),
-            xhtml: sanitize_to_xhtml(&content),
+            xhtml,
         })
     }
 }

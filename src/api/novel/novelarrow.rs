@@ -31,7 +31,8 @@ impl NovelSource for NovelArrowSource {
             FeroError::ExternalApi(format!("NovelPing: Werkkennung fehlt: {page}"))
         })?;
         let archive = format!("{HOST}/ajax/chapter-archive?novelId={id}");
-        let (_, body) = client.get_text_with(&archive, &[("X-Requested-With", "XMLHttpRequest")])?;
+        let (_, body) =
+            client.get_text_with(&archive, &[("X-Requested-With", "XMLHttpRequest")])?;
         info.chapters = parse_archive(&body, id)?;
         Ok(info)
     }
@@ -133,7 +134,10 @@ mod tests {
         assert_eq!(book_slug(old), book_slug("https://novelping.com/book/a/"));
         assert_eq!(book_slug(old).as_deref(), Some("a"));
         assert_eq!(book_slug("https://notnovelping.com/book/a"), None);
-        assert_eq!(chapter_number("https://novelarrow.com/chapter/a/9"), Some(9));
+        assert_eq!(
+            chapter_number("https://novelarrow.com/chapter/a/9"),
+            Some(9)
+        );
         assert_eq!(chapter_number("https://novelping.com/book/a/9.5"), None);
     }
 }

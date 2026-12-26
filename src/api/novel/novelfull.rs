@@ -16,8 +16,7 @@
 use scraper::{Html, Selector};
 
 use super::{
-    absolutize, extract_content, sanitize_to_xhtml, ChapterContent, ChapterRef, NovelInfo,
-    NovelSource, PoliteClient,
+    absolutize, sanitized_chapter, ChapterContent, ChapterRef, NovelInfo, NovelSource, PoliteClient,
 };
 use crate::error::{FeroError, Result};
 
@@ -73,7 +72,9 @@ impl NovelSource for NovelFullSource {
             let page_html = Html::parse_document(&page_body);
             let mut page_chapters = parse_chapter_links(&final_url, &page_html);
             if page_chapters.is_empty() {
-                break; // Ran past the last real page.
+                return Err(FeroError::ExternalApi(format!(
+                    "NovelFull: Kapitelliste auf Seite {page} fehlt: {final_url}"
+                )));
             }
             info.chapters.append(&mut page_chapters);
         }
@@ -105,13 +106,7 @@ impl NovelSource for NovelFullSource {
 }
 
 fn chapter_content(html: &Html) -> Option<String> {
-    let text = extract_content(html, &CHAPTER_CONTENT_SELECTORS)?;
-    let xhtml = sanitize_to_xhtml(&text);
-    Html::parse_fragment(&xhtml)
-        .root_element()
-        .text()
-        .any(|s| !s.trim().is_empty())
-        .then_some(xhtml)
+    sanitized_chapter(html, &CHAPTER_CONTENT_SELECTORS)
 }
 
 /// Parses the novel page: metadata plus the first chapter-list page.

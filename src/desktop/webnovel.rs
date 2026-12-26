@@ -492,7 +492,9 @@ pub(super) fn build_webnovel_subscribe_response(body: &[u8]) -> WebnovelSubscrib
             .find(|sub| same_novelping_book(sub, &url, &info.chapters))
         {
             return WebnovelSubscribeResponse {
-                subscription: Some(WebnovelSubscriptionSummary::from_subscription(existing, &ws)),
+                subscription: Some(WebnovelSubscriptionSummary::from_subscription(
+                    existing, &ws,
+                )),
                 already_subscribed: true,
                 error: None,
             };
@@ -1266,7 +1268,9 @@ fn run_webnovel_check(
             save_subscription(system_dir, &subscription)?;
             continue;
         }
-        if options.manual && (is_webview_routed(&subscription.url) || allows_browser_fallback(&subscription.url)) {
+        if options.manual
+            && (is_webview_routed(&subscription.url) || allows_browser_fallback(&subscription.url))
+        {
             uses_window = true;
         }
 
@@ -1427,8 +1431,8 @@ fn refresh_novelarrow_links(known: &mut [KnownChapter], chapters: &[ChapterRef])
         }
     }
     for chapter in known {
-        if let Some(Some(url)) = novelarrow::chapter_number(&chapter.url)
-            .and_then(|number| links.get(&number))
+        if let Some(Some(url)) =
+            novelarrow::chapter_number(&chapter.url).and_then(|number| links.get(&number))
         {
             chapter.url.clone_from(url);
         }
@@ -2360,7 +2364,11 @@ mod tests {
         assert_eq!(sub.url, url);
         let new = "https://novelping.com/book/new";
         assert!(same_novelping_book(&sub, new, &chapters));
-        assert!(!same_novelping_book(&subscription_with_title("Test"), new, &chapters));
+        assert!(!same_novelping_book(
+            &subscription_with_title("Test"),
+            new,
+            &chapters
+        ));
     }
 
     /// A novel folder must always sit exactly one level below the media-type

@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use scraper::{Html, Selector};
 
 use super::{
-    absolutize, extract_content, meta_content, og_image, sanitize_to_xhtml, ChapterContent,
-    ChapterRef, NovelInfo, NovelSource, PoliteClient,
+    absolutize, meta_content, og_image, sanitized_chapter, ChapterContent, ChapterRef, NovelInfo,
+    NovelSource, PoliteClient,
 };
 use crate::error::{FeroError, Result};
 
@@ -19,9 +19,9 @@ impl NovelSource for FreeWebNovelSource {
     }
 
     fn fetch_novel_info(&self, client: &PoliteClient, url: &str) -> Result<NovelInfo> {
-        let base = url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/');
-        let (_, body) = client.get_text(base)?;
-        parse_book(base, &body, |page| {
+        let base = book_url(url)?;
+        let (_, body) = client.get_text(&base)?;
+        parse_book(&base, &body, |page| {
             client
                 .get_text(&format!("{base}?page={page}"))
                 .map(|(_, body)| body)
@@ -30,17 +30,29 @@ impl NovelSource for FreeWebNovelSource {
 
     fn fetch_chapter(&self, client: &PoliteClient, chapter: &ChapterRef) -> Result<ChapterContent> {
         let (_, body) = client.get_text(&chapter.url)?;
-        let xhtml = extract_content(&Html::parse_document(&body), &["#article"])
-            .map(|text| sanitize_to_xhtml(&text))
-            .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| {
-                FeroError::ExternalApi(format!("FreeWebNovel: Kapiteltext fehlt: {}", chapter.url))
-            })?;
+        let html = Html::parse_document(&body);
+        let xhtml = sanitized_chapter(&html, &["#article"]).ok_or_else(|| {
+            FeroError::ExternalApi(format!("FreeWebNovel: Kapiteltext fehlt: {}", chapter.url))
+        })?;
         Ok(ChapterContent {
             title: chapter.title.clone(),
             xhtml,
         })
     }
+}
+
+fn book_url(url: &str) -> Result<String> {
+    let invalid = || FeroError::ExternalApi(format!("FreeWebNovel: Ungültige Werkadresse: {url}"));
+    let parsed = reqwest::Url::parse(url).map_err(|_| invalid())?;
+    let mut parts = parsed.path_segments().ok_or_else(invalid)?;
+    let slug = match parts.next() {
+        Some("novel" | "book") => parts.next(),
+        Some(file) => file.strip_suffix(".html"),
+        None => None,
+    }
+    .filter(|s| !s.is_empty())
+    .ok_or_else(invalid)?;
+    Ok(format!("https://freewebnovel.com/novel/{slug}"))
 }
 
 fn page_number(html: &Html, attr: &str) -> Option<usize> {
@@ -59,12 +71,10 @@ fn parse_book(
     mut load: impl FnMut(usize) -> Result<String>,
 ) -> Result<NovelInfo> {
     let first = Html::parse_document(body);
-    let missing = || {
-        FeroError::ExternalApi(format!("FreeWebNovel: Kapitelliste unvollständig: {base}"))
-    };
-    let title = meta_content(&first, "og:novel:novel_name").ok_or_else(|| {
-        FeroError::ExternalApi(format!("FreeWebNovel: Titel fehlt: {base}"))
-    })?;
+    let missing =
+        || FeroError::ExternalApi(format!("FreeWebNovel: Kapitelliste unvollständig: {base}"));
+    let title = meta_content(&first, "og:novel:novel_name")
+        .ok_or_else(|| FeroError::ExternalApi(format!("FreeWebNovel: Titel fehlt: {base}")))?;
     let pages = page_number(&first, "data-total-page")
         .filter(|n| (1..=500).contains(n))
         .ok_or_else(missing)?;
@@ -108,7 +118,9 @@ fn parse_book(
         author: meta_content(&first, "og:novel:author"),
         cover_url: og_image(&first).map(|src| absolutize(base, &src)),
         description: meta_content(&first, "og:description"),
-        completed_hint: status.as_deref().map(|s| s.eq_ignore_ascii_case("completed")),
+        completed_hint: status
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("completed")),
         source_status_text: status,
         latest_release_unix: None,
         genres: genres
@@ -131,6 +143,14 @@ mod tests {
         <div id="indexListPage" data-current-page="1" data-total-page="2" data-total-chapters="2">
         <a href="/novel/test/chapter-2">Latest</a>
         <ul id="idData"><li><a href="/novel/test/chapter-1">Book 1</a></li></ul></div>"#;
+
+    #[test]
+    fn normalizes_old_book_links_and_starts_on_page_one() {
+        for path in ["test.html", "book/test/", "novel/test?page=3"] {
+            let url = format!("https://freewebnovel.com/{path}");
+            assert_eq!(book_url(&url).unwrap(), BASE);
+        }
+    }
 
     #[test]
     fn follows_the_archive_instead_of_the_latest_releases() {
