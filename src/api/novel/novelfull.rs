@@ -8,7 +8,7 @@
 //! - Chapter list: `ul.list-chapter li a`, **paginated** 50 chapters per page
 //!   via `?page=N` links (`ul.pagination`). All pages are fetched through the
 //!   polite client so the full ToC is seen.
-//! - Chapter page: content in `div#chapter-content`.
+//! - ReadNovelFull and NovelPing use an archive and `#chr-content`.
 //!
 //! ## Dependencies:
 //! - `api::novel` – shared HTTP client and HTML utilities
@@ -22,8 +22,8 @@ use super::{
 use crate::error::{FeroError, Result};
 
 /// Content selectors for chapter pages, in priority order.
-const CHAPTER_CONTENT_SELECTORS: [&str; 3] =
-    ["div#chapter-content", "#chapter-content", ".chapter-c"];
+const CHAPTER_CONTENT_SELECTORS: [&str; 4] =
+    ["#chapter-content", "#chr-content", ".chapter-c", ".chr-c"];
 
 /// Hard cap on ToC pages so a broken pagination parse can never loop forever.
 const MAX_TOC_PAGES: u32 = 200;
@@ -43,20 +43,30 @@ impl NovelSource for NovelFullSource {
 
         // readnovelfull-style clones expose the full ToC through an AJAX
         // archive endpoint instead of paginated pages; prefer it when present.
-        if let Some(novel_id) = data_novel_id(&html) {
+        let last_page = last_pagination_page(&html).min(MAX_TOC_PAGES);
+        if let Some(novel_id) = data_novel_id(&html).filter(|_| last_page == 1) {
             let archive_url = archive_url_for(&final_url, &novel_id);
-            if let Ok((_archive_final, archive_body)) = client.get_text(&archive_url) {
-                let archive_html = Html::parse_document(&archive_body);
-                let archive_chapters = parse_chapter_links(&final_url, &archive_html);
-                if archive_chapters.len() > info.chapters.len() {
-                    info.chapters = archive_chapters;
-                    return Ok(info);
+            let required = super::host_of(&final_url)
+                .is_some_and(|host| super::host_matches(&host, "readnovelfull.com"));
+            match client.get_text(&archive_url) {
+                Ok((_, body)) => {
+                    let archive = parse_chapter_links(&final_url, &Html::parse_document(&body));
+                    if !archive.is_empty() && archive.len() >= info.chapters.len() {
+                        info.chapters = archive;
+                        return Ok(info);
+                    }
+                    if required {
+                        return Err(FeroError::ExternalApi(format!(
+                            "ReadNovelFull: Kapitelarchiv unvollständig: {final_url}"
+                        )));
+                    }
                 }
+                Err(error) if required || info.chapters.is_empty() => return Err(error),
+                Err(_) => {}
             }
         }
 
         // The chapter list is paginated; walk the remaining pages.
-        let last_page = last_pagination_page(&html).min(MAX_TOC_PAGES);
         for page in 2..=last_page {
             let page_url = with_page_param(&final_url, page);
             let (_page_final, page_body) = client.get_text(&page_url)?;
@@ -73,27 +83,39 @@ impl NovelSource for NovelFullSource {
         info.chapters
             .retain(|chapter| seen.insert(chapter.url.clone()));
 
+        if info.chapters.is_empty() {
+            return Err(FeroError::ExternalApi(format!(
+                "Keine Kapitel auf der NovelFull-Seite gefunden: {final_url}"
+            )));
+        }
         Ok(info)
     }
 
     fn fetch_chapter(&self, client: &PoliteClient, chapter: &ChapterRef) -> Result<ChapterContent> {
         let (_final_url, body) = client.get_text(&chapter.url)?;
         let html = Html::parse_document(&body);
-        let content = extract_content(&html, &CHAPTER_CONTENT_SELECTORS).ok_or_else(|| {
-            FeroError::ExternalApi(format!(
-                "NovelFull-Kapitelinhalt nicht gefunden: {}",
-                chapter.url
-            ))
+        let xhtml = chapter_content(&html).ok_or_else(|| {
+            FeroError::ExternalApi(format!("Kapitelinhalt nicht gefunden: {}", chapter.url))
         })?;
         Ok(ChapterContent {
             title: chapter.title.clone(),
-            xhtml: sanitize_to_xhtml(&content),
+            xhtml,
         })
     }
 }
 
+fn chapter_content(html: &Html) -> Option<String> {
+    let text = extract_content(html, &CHAPTER_CONTENT_SELECTORS)?;
+    let xhtml = sanitize_to_xhtml(&text);
+    Html::parse_fragment(&xhtml)
+        .root_element()
+        .text()
+        .any(|s| !s.trim().is_empty())
+        .then_some(xhtml)
+}
+
 /// Parses the novel page: metadata plus the first chapter-list page.
-fn parse_novel_page(page_url: &str, html: &Html) -> Result<NovelInfo> {
+pub(super) fn parse_novel_page(page_url: &str, html: &Html) -> Result<NovelInfo> {
     let title = first_text(html, "h3.title").ok_or_else(|| {
         FeroError::ExternalApi(format!("NovelFull-Titel nicht gefunden: {page_url}"))
     })?;
@@ -109,13 +131,7 @@ fn parse_novel_page(page_url: &str, html: &Html) -> Result<NovelInfo> {
         .as_deref()
         .map(|status| status.to_lowercase().contains("completed"));
 
-    let chapters = parse_chapter_links(page_url, html);
-    if chapters.is_empty() {
-        return Err(FeroError::ExternalApi(format!(
-            "Keine Kapitel auf der NovelFull-Seite gefunden: {page_url}"
-        )));
-    }
-
+    // Archive-only sites can legitimately have no inline chapters.
     Ok(NovelInfo {
         title,
         author,
@@ -126,16 +142,18 @@ fn parse_novel_page(page_url: &str, html: &Html) -> Result<NovelInfo> {
         latest_release_unix: None,
         genres,
         tags: Vec::new(),
-        chapters,
+        chapters: parse_chapter_links(page_url, html),
     })
 }
 
 /// Extracts the chapter links of one list page, in document order.
-fn parse_chapter_links(base_url: &str, html: &Html) -> Vec<ChapterRef> {
-    let Ok(selector) = Selector::parse("ul.list-chapter li a[href]") else {
+pub(super) fn parse_chapter_links(base_url: &str, html: &Html) -> Vec<ChapterRef> {
+    let links = "ul.list-chapter li a[href], li[data-chapter-item] a[href]";
+    let Ok(selector) = Selector::parse(links) else {
         return Vec::new();
     };
     let mut chapters = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for link in html.select(&selector) {
         let Some(href) = link.value().attr("href") else {
             continue;
@@ -153,10 +171,10 @@ fn parse_chapter_links(base_url: &str, html: &Html) -> Vec<ChapterRef> {
         if title.is_empty() {
             continue;
         }
-        chapters.push(ChapterRef {
-            title,
-            url: absolutize(base_url, href),
-        });
+        let url = absolutize(base_url, href);
+        if seen.insert(url.clone()) {
+            chapters.push(ChapterRef { title, url });
+        }
     }
     chapters
 }
@@ -168,7 +186,7 @@ fn data_novel_id(html: &Html) -> Option<String> {
         .next()?
         .value()
         .attr("data-novel-id")
-        .filter(|id| id.chars().all(|c| c.is_ascii_digit()))
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
         .map(str::to_string)
 }
 
@@ -240,7 +258,7 @@ fn first_attr(html: &Html, raw_selector: &str, attr: &str) -> Option<String> {
 ///
 /// NovelFull renders rows as `<div><h3>Genre:</h3><a>…</a>, <a>…</a></div>`.
 fn info_row_values(html: &Html, label: &str) -> Vec<String> {
-    let Ok(row_selector) = Selector::parse(".info div") else {
+    let Ok(row_selector) = Selector::parse(".info div, .info li") else {
         return Vec::new();
     };
     let Ok(label_selector) = Selector::parse("h3") else {
@@ -319,6 +337,29 @@ mod tests {
         );
         assert_eq!(info.chapters.len(), 2);
         assert_eq!(info.chapters[0].title, "Chapter 0 - prologue");
+    }
+
+    #[test]
+    fn readnovelfull_archive_metadata_and_chapter_content() {
+        let html = Html::parse_document(
+            r#"<h3 class="title">Test</h3><div data-novel-id="2098"></div>
+            <ul class="info info-meta"><li><h3>Author:</h3><a>A</a></li>
+            <li><h3>Genre:</h3><a>Fantasy</a></li>
+            <li><h3>Status:</h3><a>Completed</a></li></ul>"#,
+        );
+        let url = "https://readnovelfull.com/test.html";
+        let info = parse_novel_page(url, &html).unwrap();
+        assert!(info.chapters.is_empty());
+        assert_eq!(info.author.as_deref(), Some("A"));
+        assert_eq!(info.genres, ["Fantasy"]);
+        assert_eq!(info.completed_hint, Some(true));
+        assert_eq!(data_novel_id(&html).as_deref(), Some("2098"));
+        let chapter = Html::parse_document(
+            r#"<nav>Next</nav><div id="chr-content" class="chr-c"><p>Text</p></div>"#,
+        );
+        assert_eq!(chapter_content(&chapter).unwrap(), "<p>Text</p>");
+        let empty = Html::parse_document(r#"<div id="chr-content"><p>  </p></div>"#);
+        assert!(chapter_content(&empty).is_none());
     }
 
     #[test]

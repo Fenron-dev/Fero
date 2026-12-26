@@ -17,6 +17,7 @@
 //! - `reqwest::blocking` – synchronous HTTP inside URI-scheme handler threads
 
 pub mod chikari;
+pub mod freewebnovel;
 pub mod generic;
 pub mod lightnovelpub;
 pub mod novelarrow;
@@ -137,19 +138,19 @@ pub fn detect_source(url: &str) -> Box<dyn NovelSource> {
         Box::new(chikari::ChikariSource)
     } else if host_matches(&host, "novelfire.net") {
         Box::new(novelfire::NovelFireSource)
+    } else if host_matches(&host, "freewebnovel.com") {
+        Box::new(freewebnovel::FreeWebNovelSource)
     } else if host_matches(&host, "novelupdates.com") {
         Box::new(novelupdates::NovelUpdatesSource)
     } else if host_matches(&host, "wtr-lab.com") {
         // Next.js-Anwendung: Metadaten im __NEXT_DATA__, Kapitelliste und
         // Kapiteltext je hinter einem eigenen API-Aufruf.
         Box::new(wtrlab::WtrLabSource)
-    } else if host_matches(&host, "novelarrow.com") {
-        // JS-rendered SPA — fetched through the browser window; dedicated
-        // adapter reads the full chapter list from the "chapters" tab.
+    } else if host_matches(&host, "novelarrow.com") || host_matches(&host, "novelping.com") {
+        // NovelArrow moved to NovelPing. The full archive is now plain HTML.
         Box::new(novelarrow::NovelArrowSource)
     } else {
-        // Everything else — incl. novellunar.com (JS-rendered) and
-        // freewebnovel.com (Cloudflare) — runs through the heuristic parser.
+        // Everything else, including novellunar.com, uses the heuristic parser.
         // For the webview-routed hosts the browser window supplies the
         // fully-rendered HTML, which the heuristic parses like any other page.
         Box::new(generic::GenericSource)
@@ -210,13 +211,12 @@ pub struct BrowserSession {
 /// not plain HTTP — either Cloudflare binds clearance to the browser's TLS
 /// fingerprint (novelupdates, freewebnovel, lightnovelpub, novelfire,
 /// novelphoenix) or the content is rendered client-side by JavaScript
-/// (novellunar, novelarrow).
+/// (novellunar).
 /// These are only ever routed on an explicit, manual user action (never in
 /// background checks).
-pub const WEBVIEW_ROUTED_HOSTS: [&str; 7] = [
+pub const WEBVIEW_ROUTED_HOSTS: [&str; 6] = [
     "novelupdates.com",
     "novellunar.com",
-    "novelarrow.com",
     "freewebnovel.com",
     "lightnovelpub.me",
     "novelfire.net",
@@ -232,6 +232,14 @@ pub fn is_webview_routed(url: &str) -> bool {
                 .any(|routed| host == *routed || host.ends_with(&format!(".{routed}")))
         })
         .unwrap_or(false)
+}
+
+/// These sites also serve normal HTML. Keep background checks available and
+/// offer the interactive browser only on an actual challenge in a manual run.
+pub(crate) fn allows_browser_fallback(url: &str) -> bool {
+    host_of(url).is_some_and(|host| {
+        host_matches(&host, "royalroad.com") || host_matches(&host, "novelfull.com")
+    })
 }
 
 /// A fetcher that returns fully-rendered HTML for a URL by driving an embedded
@@ -375,6 +383,13 @@ impl PoliteClient {
             self.respect_delay(url);
             match self.try_get(url, headers) {
                 Ok(result) => return Ok(result),
+                Err(RequestFailure::Challenge(error)) => {
+                    if let Some(renderer) = self.renderer.as_ref().filter(|_| allows_browser_fallback(url)) {
+                        self.respect_delay(url);
+                        return Ok((url.to_string(), renderer(url)?));
+                    }
+                    return Err(error);
+                }
                 Err(RequestFailure::Fatal(error)) => return Err(error),
                 Err(RequestFailure::Transient(error)) => {
                     if attempt as usize >= RETRY_BACKOFF_SECS.len() || attempt >= MAX_RETRIES {
@@ -427,7 +442,7 @@ impl PoliteClient {
             self.respect_delay_with(url, delay);
             match self.try_get_bytes(url, referer) {
                 Ok(bytes) => return Ok(bytes),
-                Err(RequestFailure::Fatal(error)) => return Err(error),
+                Err(RequestFailure::Fatal(error) | RequestFailure::Challenge(error)) => return Err(error),
                 Err(RequestFailure::Transient(error)) => {
                     if attempt as usize >= RETRY_BACKOFF_SECS.len() || attempt >= MAX_RETRIES {
                         return Err(error);
@@ -528,7 +543,7 @@ impl PoliteClient {
             }
             match Self::send_for_text(request, url) {
                 Ok((_, text)) => return Ok(text),
-                Err(RequestFailure::Fatal(error)) => return Err(error),
+                Err(RequestFailure::Fatal(error) | RequestFailure::Challenge(error)) => return Err(error),
                 Err(RequestFailure::Transient(error)) => {
                     if attempt as usize >= RETRY_BACKOFF_SECS.len() || attempt >= MAX_RETRIES {
                         return Err(error);
@@ -572,18 +587,13 @@ impl PoliteClient {
         let status = response.status();
         let final_url = response.url().to_string();
 
+        if matches!(status.as_u16(), 403 | 503) && is_cloudflare_challenge(&response) {
+            return Err(RequestFailure::Challenge(cloudflare_error(url)));
+        }
         if status.as_u16() == 429 || status.is_server_error() {
-            // Cloudflare challenges answer with 403/503 and a server header;
-            // 403 is handled below because retrying a challenge is pointless.
-            if is_cloudflare_challenge(&response) {
-                return Err(RequestFailure::Fatal(cloudflare_error(url)));
-            }
             return Err(RequestFailure::Transient(FeroError::ExternalApi(format!(
                 "{url} answered with status {status}"
             ))));
-        }
-        if status.as_u16() == 403 && is_cloudflare_challenge(&response) {
-            return Err(RequestFailure::Fatal(cloudflare_error(url)));
         }
         if !status.is_success() {
             return Err(RequestFailure::Fatal(FeroError::ExternalApi(format!(
@@ -663,6 +673,7 @@ fn response_too_large(url: &str, limit: usize) -> RequestFailure {
 /// Distinguishes retryable failures from permanent ones.
 enum RequestFailure {
     Transient(FeroError),
+    Challenge(FeroError),
     Fatal(FeroError),
 }
 
@@ -675,10 +686,9 @@ fn cloudflare_error(url: &str) -> FeroError {
 fn is_cloudflare_challenge(response: &reqwest::blocking::Response) -> bool {
     response
         .headers()
-        .get("server")
+        .get("cf-mitigated")
         .and_then(|value| value.to_str().ok())
-        .map(|server| server.to_ascii_lowercase().contains("cloudflare"))
-        .unwrap_or(false)
+        .is_some_and(|value| value.eq_ignore_ascii_case("challenge"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1109,7 +1119,7 @@ mod tests {
         );
         assert_eq!(
             detect_source("https://freewebnovel.com/book/x").id(),
-            "generic"
+            "freewebnovel"
         );
         assert_eq!(
             detect_source("https://lightnovelpub.me/book/x").id(),
@@ -1127,15 +1137,33 @@ mod tests {
             detect_source("https://novelarrow.com/novel/x").id(),
             "novelarrow"
         );
+        assert_eq!(
+            detect_source("https://novelping.com/book/x").id(),
+            "novelarrow"
+        );
+        assert_eq!(detect_source("https://novelight.net/book/x").id(), "novelight");
+        for host in [
+            "novelfull.com",
+            "novelfull.net",
+            "novgo.net",
+            "readnovelfull.com",
+        ] {
+            assert_eq!(detect_source(&format!("https://{host}/x")).id(), "novelfull");
+        }
         assert_eq!(detect_source("https://random-site.org/n/1").id(), "generic");
     }
 
     #[test]
     fn browser_routing_covers_challenged_sources_but_rejects_lookalikes() {
+        for host in ["royalroad.com", "novelfull.com"] {
+            let url = format!("https://www.{host}/x");
+            assert!(allows_browser_fallback(&url));
+            assert!(!is_webview_routed(&url));
+            assert!(!allows_browser_fallback(&format!("https://not{host}/x")));
+        }
         for host in [
             "novelupdates.com",
             "novellunar.com",
-            "novelarrow.com",
             "freewebnovel.com",
             "lightnovelpub.me",
             "novelfire.net",

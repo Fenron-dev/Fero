@@ -1418,11 +1418,13 @@ fn check_one(
     fs::create_dir_all(&series_dir).map_err(FeroError::from)?;
     ensure_cover(client, subscription, &series_dir);
 
+    // Older checks may have queued the site's bogus WordPress entries.
+    // Leave any stored files and indices untouched.
     let mut pending: Vec<usize> = subscription
         .known_chapters
         .iter()
         .enumerate()
-        .filter(|(_, chapter)| chapter.needs_fetch())
+        .filter(|(_, chapter)| chapter.needs_fetch() && !manga::madara::is_plugin_entry(&chapter.url))
         .map(|(position, _)| position)
         .collect();
     // Gesamtbestand deckeln (zum Reinschnuppern), zusaetzlich zum Lauf-Limit.

@@ -4,7 +4,7 @@
 //! a file rather than growing a shared one.
 
 use super::*;
-use crate::api::novel::status as novel_status;
+use crate::api::novel::{allows_browser_fallback, novelarrow, status as novel_status};
 use crate::core::batching;
 use crate::core::status::{self, SeriesStatus};
 
@@ -454,7 +454,7 @@ pub(super) fn build_webnovel_subscribe_response(body: &[u8]) -> WebnovelSubscrib
     };
     // Subscribing is always user-initiated → whitelisted (Cloudflare /
     // JS-rendered) hosts are fetched through the visible browser window.
-    let uses_window = is_webview_routed(&url);
+    let uses_window = is_webview_routed(&url) || allows_browser_fallback(&url);
     if uses_window {
         client = client.with_renderer(std::sync::Arc::new(|url: &str| render_page_via_window(url)));
     }
@@ -478,6 +478,25 @@ pub(super) fn build_webnovel_subscribe_response(body: &[u8]) -> WebnovelSubscrib
     };
     if uses_window {
         close_browser_window();
+    }
+
+    // Both the domain and the slug may have changed. The new archive links
+    // identify the book even if the original subscription URL stayed put.
+    if source.id() == "novelarrow" {
+        let all = match list_subscriptions(&ws.store) {
+            Ok(all) => all,
+            Err(error) => return WebnovelSubscribeResponse::error(error.to_string()),
+        };
+        if let Some(existing) = all
+            .iter()
+            .find(|sub| same_novelping_book(sub, &url, &info.chapters))
+        {
+            return WebnovelSubscribeResponse {
+                subscription: Some(WebnovelSubscriptionSummary::from_subscription(existing, &ws)),
+                already_subscribed: true,
+                error: None,
+            };
+        }
     }
 
     let mut subscription = Subscription::new(url, source.id(), info.title.clone());
@@ -1247,7 +1266,7 @@ fn run_webnovel_check(
             save_subscription(system_dir, &subscription)?;
             continue;
         }
-        if is_webview_routed(&subscription.url) {
+        if options.manual && (is_webview_routed(&subscription.url) || allows_browser_fallback(&subscription.url)) {
             uses_window = true;
         }
 
@@ -1379,6 +1398,43 @@ fn status_source_for(subscription: &Subscription) -> Option<String> {
         .map(|_| subscription.url.clone())
 }
 
+fn same_novelping_book(sub: &Subscription, url: &str, chapters: &[ChapterRef]) -> bool {
+    let Some(old) = novelarrow::book_slug(&sub.url) else {
+        return false;
+    };
+    let Some(current) = chapters.first().and_then(|c| novelarrow::book_slug(&c.url)) else {
+        return false;
+    };
+    old == current
+        || novelarrow::book_slug(url).as_ref() == Some(&old)
+        || sub
+            .known_chapters
+            .iter()
+            .any(|c| novelarrow::book_slug(&c.url).as_ref() == Some(&current))
+}
+
+/// Repoint the previous domain's chapter records before the ordinary URL
+/// diff. A chapter's cache index, download state and block membership survive.
+fn refresh_novelarrow_links(known: &mut [KnownChapter], chapters: &[ChapterRef]) {
+    let mut links = HashMap::new();
+    for chapter in chapters {
+        if let Some(number) = novelarrow::chapter_number(&chapter.url) {
+            // More than one part with the same number is ambiguous.
+            links
+                .entry(number)
+                .and_modify(|link| *link = None)
+                .or_insert(Some(&chapter.url));
+        }
+    }
+    for chapter in known {
+        if let Some(Some(url)) = novelarrow::chapter_number(&chapter.url)
+            .and_then(|number| links.get(&number))
+        {
+            chapter.url.clone_from(url);
+        }
+    }
+}
+
 fn check_one_subscription(
     ws: &Workspace,
     client: &PoliteClient,
@@ -1485,6 +1541,9 @@ fn check_one_subscription(
     enrich_from_goodreads(client, subscription, options.goodreads_mode);
     enrich_from_anilist(subscription);
 
+    if source.id() == "novelarrow" {
+        refresh_novelarrow_links(&mut subscription.known_chapters, &info.chapters);
+    }
     // Diff the ToC against known chapters by normalized URL. Known chapters
     // that vanished upstream are kept — local content is never discarded.
     let known: HashSet<String> = subscription
@@ -2274,6 +2333,34 @@ mod tests {
 
     fn subscription_with_title(title: &str) -> Subscription {
         Subscription::new("https://example.com/novel", "generic", title)
+    }
+
+    #[test]
+    fn novelping_keeps_cache_indexes_and_recognizes_the_renamed_subscription() {
+        let url = "https://novelarrow.com/novel/old";
+        let mut sub = Subscription::new(url, "novelarrow", "Test");
+        sub.known_chapters.push(KnownChapter {
+            index: 4,
+            title: "Test".into(),
+            url: "https://novelarrow.com/chapter/old/chapter-7-before".into(),
+            volume: None,
+            page_count: None,
+            downloaded_at_unix: Some(123),
+            placeholder: false,
+        });
+        let chapters = [ChapterRef {
+            title: "Seven".into(),
+            url: "https://novelping.com/book/new/cchapter-7".into(),
+        }];
+        refresh_novelarrow_links(&mut sub.known_chapters, &chapters);
+        let known = &sub.known_chapters[0];
+        assert_eq!(known.index, 4);
+        assert_eq!(known.downloaded_at_unix, Some(123));
+        assert_eq!(known.url, chapters[0].url);
+        assert_eq!(sub.url, url);
+        let new = "https://novelping.com/book/new";
+        assert!(same_novelping_book(&sub, new, &chapters));
+        assert!(!same_novelping_book(&subscription_with_title("Test"), new, &chapters));
     }
 
     /// A novel folder must always sit exactly one level below the media-type

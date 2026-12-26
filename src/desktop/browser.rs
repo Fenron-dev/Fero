@@ -669,6 +669,7 @@ const BROWSER_RELAY_SCRIPT: &str = r#"
   window.__mvData = null;
   window.__mvMode = 'gz';
   window.__mvPath = '';
+  window.__mvPage = '';
   function isChallenge(){
     var t=(document.title||'').toLowerCase();
     if(t.indexOf('just a moment')>=0) return true;
@@ -679,14 +680,20 @@ const BROWSER_RELAY_SCRIPT: &str = r#"
   window.__mvGet = function(kind, i){
     try {
       if (isChallenge()) { return 'CH'; }
+      var errorCode = document.querySelector('#cf-error-details .cf-error-code');
+      if (errorCode && /^5\d\d$/.test(errorCode.textContent.trim())) {
+        return 'HTTP:' + errorCode.textContent.trim();
+      }
       if (window.__mvData === null) { return 'WAIT'; }
-      if (kind === 'meta') { return 'READY:' + window.__mvData.length + ':' + window.__mvMode + ':' + (window.__mvPath||''); }
+      if (kind === 'meta') { return 'READY:' + window.__mvData.length + ':' + window.__mvMode + ':' + window.__mvPage + ':' + window.__mvPath; }
       return window.__mvData.substr(i * 4000, 4000);
     } catch(e) { return 'ERR'; }
   };
   async function build(){
     try{
       if (isChallenge()) { done=false; return; }
+      var path=location.pathname;
+      var page=new URLSearchParams(location.search).get('page') || '1';
       var html=document.documentElement.outerHTML;
       html=html.replace(/<script[\s\S]*?<\/script>/gi,'');
       html=html.replace(/<style[\s\S]*?<\/style>/gi,'');
@@ -704,7 +711,8 @@ const BROWSER_RELAY_SCRIPT: &str = r#"
       }
       var d='0123456789abcdef'; var hex='';
       for(var i=0;i<bytes.length;i++){ hex+=d[(bytes[i]>>>4)&15]+d[bytes[i]&15]; }
-      window.__mvData=hex; window.__mvMode=mode; window.__mvPath=location.pathname;
+      window.__mvData=hex; window.__mvMode=mode; window.__mvPath=path;
+      window.__mvPage=/^\d+$/.test(page) ? page : '1';
     }catch(e){ window.__mvData=''; window.__mvMode='err'; }
   }
   // Capture once the DOM has quiesced AND carries enough text: SPA chapter
@@ -943,10 +951,29 @@ pub(crate) fn render_page_via_window(url: &str) -> Result<String> {
             }
             continue;
         }
+        if let Some(code @ 500..=599) = meta.strip_prefix("HTTP:").and_then(|s| s.parse::<u16>().ok()) {
+            return Err(FeroError::ExternalApi(format!(
+                "Quelle derzeit nicht erreichbar (HTTP {code}): {url}"
+            )));
+        }
+        // Check the deadline before processing READY too. A permanent
+        // redirect or repeated stale capture used to wait forever here.
+        let budget = if challenge_seen {
+            CHALLENGE_WAIT_SECS
+        } else {
+            RENDER_TIMEOUT_SECS
+        };
+        if start.elapsed() >= std::time::Duration::from_secs(budget) {
+            debug_log(&format!("render: FAIL Timeout (letztes meta='{meta}')"));
+            return Err(FeroError::ExternalApi(
+                "Seite konnte im Browserfenster nicht gerendert werden (Timeout).".to_string(),
+            ));
+        }
         if let Some(ready) = meta.strip_prefix("READY:") {
-            let mut parts = ready.split(':');
+            let mut parts = ready.splitn(4, ':');
             let total: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             let mode = parts.next().unwrap_or("gz").to_string();
+            let page = parts.next().unwrap_or("");
             let page_path = parts.next().unwrap_or("").to_string();
             if total == 0 {
                 continue;
@@ -958,13 +985,12 @@ pub(crate) fn render_page_via_window(url: &str) -> Result<String> {
                 ));
             }
             // Reject a capture that belongs to the previously loaded page: the
-            // relay reports its own `location.pathname`, which must match the
-            // page we navigated to. Guards against reading stale content while
-            // an SPA navigation is still in flight.
+            // same path is reused by every page of a chapter archive.
             if !page_path.is_empty() {
                 let want = target.path().trim_end_matches('/');
                 let got = page_path.trim_end_matches('/');
-                if want != got {
+                let expected_page = target.query_pairs().find(|(key, _)| key == "page");
+                if want != got || expected_page.is_some_and(|(_, value)| page != value) {
                     debug_log(&format!(
                         "render: stale Seite path='{page_path}' erwartet='{}' → warte",
                         target.path()
@@ -1033,17 +1059,5 @@ pub(crate) fn render_page_via_window(url: &str) -> Result<String> {
             return Ok(html);
         }
 
-        // meta == "WAIT"/"ERR"/empty → keep waiting up to the render budget.
-        let budget = if challenge_seen {
-            CHALLENGE_WAIT_SECS
-        } else {
-            RENDER_TIMEOUT_SECS
-        };
-        if start.elapsed() >= std::time::Duration::from_secs(budget) {
-            debug_log(&format!("render: FAIL Timeout (letztes meta='{meta}')"));
-            return Err(FeroError::ExternalApi(
-                "Seite konnte im Browserfenster nicht gerendert werden (Timeout).".to_string(),
-            ));
-        }
     }
 }

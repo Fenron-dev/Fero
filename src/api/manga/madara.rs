@@ -27,7 +27,7 @@ use super::{
     extract_chapter_number, extract_volume, tidy_text, MangaChapterRef, MangaInfo, MangaSource,
     PageImage,
 };
-use crate::api::novel::{absolutize, PoliteClient};
+use crate::api::novel::{absolutize, host_of, PoliteClient};
 use crate::error::{FeroError, Result};
 
 /// Madara-theme adapter.
@@ -56,6 +56,18 @@ impl MangaSource for MadaraSource {
             .map(|url| PageImage::with_referer(url, final_url.clone()))
             .collect())
     }
+}
+
+/// ManhuaPlus lists WordPress directories as chapters (mu-plugins, mu-plugins_2,
+/// ...). Match only those paths, keeping unnumbered specials and real chapters.
+pub(crate) fn is_plugin_entry(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let slug = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let plugin = slug == "mu-plugins"
+        || slug
+            .strip_prefix("mu-plugins_")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+    plugin && host_of(url).is_some_and(|host| super::matches_host(&host, &["manhuaplus.com"]))
 }
 
 /// Parses a Madara series page: metadata plus the full chapter list.
@@ -92,7 +104,7 @@ fn parse_series_page(page_url: &str, body: &str) -> Result<MangaInfo> {
             continue;
         };
         let url = absolutize(page_url, href.trim());
-        if !seen.insert(url.clone()) {
+        if is_plugin_entry(&url) || !seen.insert(url.clone()) {
             continue;
         }
         if let Some(released) = row
@@ -350,6 +362,17 @@ mod tests {
         let info = parse_series_page("https://x.example/manga/y/", page)
             .expect("series page should parse");
         assert_eq!(info.completed_hint, None);
+    }
+
+    #[test]
+    fn skips_spurious_wordpress_entries_but_keeps_specials() {
+        let body = r#"<div class="post-title"><h1>Test</h1></div>
+            <li class="wp-manga-chapter"><a href="mu-plugins/">mu-plugins</a></li>
+            <li class="wp-manga-chapter"><a href="mu-plugins_2/">mu-plugins</a></li>
+            <li class="wp-manga-chapter"><a href="special/">Special</a></li>"#;
+        let info = parse_series_page("https://manhuaplus.com/manga/test/", body).unwrap();
+        assert_eq!(info.chapters.len(), 1);
+        assert_eq!(info.chapters[0].title, "Special");
     }
 
     #[test]

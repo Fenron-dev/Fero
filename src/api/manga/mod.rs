@@ -145,10 +145,11 @@ pub trait MangaSource {
 }
 
 /// Hosts with a manga adapter, for the user-facing error message.
-const SUPPORTED_HOSTS: [&str; 7] = [
+const SUPPORTED_HOSTS: [&str; 8] = [
     "chikari.moe",
     "mangatown.com",
     "fanfox.net",
+    "mangafox.la",
     "webtoons.com",
     "mangaread.org",
     "manhuaplus.com",
@@ -167,14 +168,14 @@ const THEMESIA_HOSTS: [&str; 1] = ["hentai20.io"];
 /// no heuristic fallback.
 pub fn detect_source(url: &str) -> Option<Box<dyn MangaSource>> {
     let host = crate::api::novel::host_of(url).unwrap_or_default();
-    if host.ends_with("mangatown.com") {
+    if matches_host(&host, &["mangatown.com"]) {
         Some(Box::new(mangatown::MangaTownSource))
     } else if matches_host(&host, &["chikari.moe"]) {
         Some(Box::new(chikari::ChikariSource))
-    } else if host.ends_with("fanfox.net") || host.ends_with("mangafox.la") {
+    } else if matches_host(&host, &["fanfox.net", "mangafox.la"]) {
         // FanFox and its mangafox.la mirror serve identical markup.
         Some(Box::new(fanfox::FanFoxSource))
-    } else if host.ends_with("webtoons.com") {
+    } else if matches_host(&host, &["webtoons.com"]) {
         Some(Box::new(webtoons::WebtoonsSource))
     } else if matches_host(&host, &MADARA_HOSTS) {
         Some(Box::new(madara::MadaraSource))
@@ -393,6 +394,10 @@ mod tests {
         assert!(matches_host("mangaread.org", &["mangaread.org"]));
         // A domain merely ending in the same letters must not match.
         assert!(!matches_host("evilmangaread.org", &["mangaread.org"]));
+        for host in SUPPORTED_HOSTS {
+            assert!(detect_source(&format!("https://www.{host}/manga/x")).is_some());
+            assert!(detect_source(&format!("https://not{host}/manga/x")).is_none());
+        }
     }
 
     #[test]

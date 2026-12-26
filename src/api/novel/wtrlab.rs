@@ -12,7 +12,7 @@
 //! |---|---|
 //! | Metadata | `__NEXT_DATA__` of the series page |
 //! | Chapter list | `GET /api/chapters/<raw_id>` |
-//! | Chapter text | `POST /api/reader/get` |
+//! | Chapter text | `POST /api/reader/get`, then optionally GET its content_url |
 //!
 //! The chapter text is the reason [`PoliteClient::post_json`] exists: WTR-Lab
 //! answers only a request that names the novel and the chapter in a body.
@@ -82,7 +82,18 @@ impl NovelSource for WtrLabSource {
             request,
             &[("Referer", chapter.url.as_str())],
         )?;
-        parse_chapter_body(&body, &chapter.title, &chapter.url)
+        parse_chapter_body(&body, &chapter.title, &chapter.url, |path| {
+            // The temporary URL must never end up in the log or subscription.
+            client
+                .get_text_with(&format!("{HOST}{path}"), &[("Referer", &chapter.url)])
+                .map(|(_, text)| text)
+                .map_err(|_| {
+                    FeroError::ExternalApi(format!(
+                        "WTR-Lab: Kapiteltext konnte nicht abgerufen werden: {}",
+                        chapter.url
+                    ))
+                })
+        })
     }
 }
 
@@ -204,7 +215,7 @@ fn parse_chapter_list(
 /// Locked and unreleased chapters are reported rather than stored: an empty
 /// chapter would be written into the EPUB as a real one, and the block it sits
 /// in never gets rebuilt.
-fn parse_chapter_body(body: &str, fallback_title: &str, url: &str) -> Result<ChapterContent> {
+fn reader_response(body: &str, url: &str) -> Result<Value> {
     let parsed: Value = serde_json::from_str(body)
         .map_err(|e| FeroError::ExternalApi(format!("WTR-Lab: Antwort unlesbar: {e}")))?;
 
@@ -219,10 +230,49 @@ fn parse_chapter_body(body: &str, fallback_title: &str, url: &str) -> Result<Cha
         };
         return Err(FeroError::ExternalApi(format!("{reason}: {url}")));
     }
-    if parsed.pointer("/chapter/locked").and_then(Value::as_bool) == Some(true) {
+    if parsed.pointer("/chapter/locked").and_then(Value::as_bool) == Some(true)
+        || parsed.pointer("/chapter/released").and_then(Value::as_bool) == Some(false)
+    {
         return Err(FeroError::ExternalApi(format!(
-            "Kapitel ist gesperrt (kostenpflichtig): {url}"
+            "WTR-Lab: Kapitel ist gesperrt oder noch nicht veröffentlicht: {url}"
         )));
+    }
+    Ok(parsed)
+}
+
+fn parse_chapter_body(
+    body: &str,
+    fallback_title: &str,
+    url: &str,
+    fetch: impl FnOnce(&str) -> Result<String>,
+) -> Result<ChapterContent> {
+    let mut parsed = reader_response(body, url)?;
+    // Older answers contain the paragraphs inline. New ones supply a signed
+    // path for this one chapter. Never follow arbitrary URLs or chain requests.
+    if let Some(path) = parsed.get("content_url").and_then(Value::as_str) {
+        let (raw_id, number) = chapter_key(url)?;
+        let id = flexible_u64(parsed.pointer("/chapter/id"));
+        if !path.starts_with("/api/v2/reader/content/")
+            || path.contains("..")
+            || !path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+            || id.is_none()
+            || flexible_u64(parsed.pointer("/chapter/raw_id")) != Some(raw_id)
+            || flexible_u64(parsed.pointer("/chapter/order")) != Some(number)
+        {
+            return Err(FeroError::ExternalApi(format!(
+                "WTR-Lab: Ungültiger Inhaltslink für {url}"
+            )));
+        }
+        parsed = reader_response(&fetch(path)?, url)?;
+        if flexible_u64(parsed.pointer("/data/raw_id")) != Some(raw_id)
+            || flexible_u64(parsed.pointer("/data/chapter_id")) != id
+        {
+            return Err(FeroError::ExternalApi(format!(
+                "WTR-Lab: Antwort gehört zu einem anderen Kapitel: {url}"
+            )));
+        }
     }
 
     let paragraphs = parsed
@@ -430,13 +480,40 @@ mod tests {
     fn a_chapter_becomes_escaped_xhtml() {
         let body = r#"{"success":true,"chapter":{"locked":false},
           "data":{"data":{"title":"Kapitel 1","body":["Erster Absatz.","Zweiter & <dritter>.","  "]}}}"#;
-        let content = parse_chapter_body(body, "Ersatztitel", "https://wtr-lab.com/x").unwrap();
+        let content = parse_chapter_body(body, "Ersatztitel", "https://wtr-lab.com/x", |_| {
+            panic!("inline content")
+        })
+        .unwrap();
 
         assert_eq!(content.title, "Kapitel 1");
         assert!(content.xhtml.contains("<p>Erster Absatz.</p>"));
         // Leere Absaetze fallen weg, Sonderzeichen werden entschaerft.
         assert!(content.xhtml.contains("&amp;"), "{}", content.xhtml);
         assert!(!content.xhtml.contains("<dritter>"), "{}", content.xhtml);
+    }
+
+    #[test]
+    fn follows_only_the_expected_reader_content_path_and_checks_ids() {
+        let url = "https://wtr-lab.com/en/novel/7/example/chapter-1";
+        let body = r#"{"success":true,"content_url":"/api/v2/reader/content/v1/ai/7/42/en/token",
+          "chapter":{"raw_id":7,"id":42,"order":1,"locked":false,"released":true}}"#;
+        let text = r#"{"success":true,"data":{"raw_id":7,"chapter_id":42,
+          "data":{"body":["Kapiteltext"]}}}"#;
+        let result = parse_chapter_body(body, "Titel", url, |path| {
+            assert_eq!(path, "/api/v2/reader/content/v1/ai/7/42/en/token");
+            Ok(text.to_string())
+        })
+        .unwrap();
+        assert!(result.xhtml.contains("Kapiteltext"));
+        assert!(parse_chapter_body(body, "Titel", url, |_| Ok(text.replace("42", "43"))).is_err());
+        for invalid in [
+            body.replace("/api/", "https://example.org/api/"),
+            body.replace("/v1/", "/../"),
+            body.replace("false", "true"),
+            body.replace("order\":1", "order\":2"),
+        ] {
+            assert!(parse_chapter_body(&invalid, "Titel", url, |_| panic!()).is_err());
+        }
     }
 
     /// Ein gesperrtes Kapitel muss auffallen. Ein leeres Kapitel landete sonst
@@ -449,7 +526,7 @@ mod tests {
             r#"{"success":true,"data":{"data":{"body":["   "]}}}"#,
             r#"{"success":false,"requireTurnstile":true}"#,
         ] {
-            let result = parse_chapter_body(body, "t", "https://wtr-lab.com/x");
+            let result = parse_chapter_body(body, "t", "https://wtr-lab.com/x", |_| panic!());
             assert!(matches!(result, Err(FeroError::ExternalApi(_))), "{body}");
         }
     }
